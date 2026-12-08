@@ -267,6 +267,11 @@ and used instead of `CAPTURE_INTERFACE` until the next reboot; asking for anothe
 while capture runs switches to it. The agent warns when the interface has no link. The MCP
 server must run as root for this (as `bacnet-mcp.service` does).
 
+To pick an interface, ask the agent "What network interfaces are available?" or "Which
+network interfaces are active?" (MCP tool `get_network_interfaces`): it lists each interface
+with its type, whether it is active (up, with a link), its IPv4 addresses and the one being
+captured.
+
 Settings live in `/etc/default/bacnet-capture` (restart the service after changing them):
 
 | Setting | Default | Meaning |

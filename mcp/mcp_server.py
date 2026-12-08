@@ -5,6 +5,7 @@ SPDX-License-Identifier: BSD-3-Clause
 
 import asyncio
 import inspect
+import json
 import re
 import sys
 from fastmcp import FastMCP
@@ -343,6 +344,78 @@ async def control_capture(action: str = "status", interface: Optional[str] = Non
     elif running:
         return await _capture_state(f"Capture was already on for {_capture_interface()}.")
     return await _start_capture(note)
+
+
+class InterfaceInfo(BaseModel):
+    name: str
+    kind: str                      # ethernet, wireless, can, other
+    up: bool = False               # administratively up
+    link: bool = False             # cable/carrier present
+    active: bool = False           # up with a link: traffic can be captured
+    ipv4: list[str] = Field(default_factory=list)
+    mac: Optional[str] = None
+    speed_mbps: Optional[int] = None
+    capturing: bool = False        # live capture is running on it
+
+class InterfacesResponse(BaseModel):
+    status: str
+    count: int
+    active: int
+    interfaces: list[InterfaceInfo]
+
+
+def _sys_net(name: str, item: str) -> Optional[str]:
+    try:
+        return (Path("/sys/class/net") / name / item).read_text().strip()
+    except OSError:
+        return None
+
+
+async def _ipv4_addresses() -> dict[str, list[str]]:
+    """IPv4 addresses per interface, from `ip -j -4 addr`."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ip", "-j", "-4", "addr", "show",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), 10)
+        return {i["ifname"]: [f'{a["local"]}/{a["prefixlen"]}' for a in i.get("addr_info", [])
+                              if a.get("family") == "inet"]
+                for i in json.loads(out or b"[]")}
+    except Exception:
+        return {}
+
+
+@mcp.tool()
+async def get_network_interfaces() -> InterfacesResponse:
+    """Lists the gateway's network interfaces: whether each is active (up with a link),
+    its IPv4 addresses, and which one live capture is using.
+
+    Returns:
+        InterfacesResponse: The interfaces, active ones first.
+    """
+    logger.info("Tool: get_network_interfaces called")
+    addresses = await _ipv4_addresses()
+    _, state = await _systemctl("is-active", CAPTURE_SERVICE)
+    capture_on = _capture_interface() if state in ("active", "activating") else None
+    result = []
+    for name in _interfaces():
+        wireless = (Path("/sys/class/net") / name / "wireless").is_dir()
+        kind = {"1": "wireless" if wireless else "ethernet", "280": "can"}.get(
+            _sys_net(name, "type") or "", "other")
+        up = _sys_net(name, "operstate") in ("up", "unknown") or \
+            bool(int(_sys_net(name, "flags") or "0", 16) & 0x1)
+        link = _sys_net(name, "carrier") == "1"
+        speed = _sys_net(name, "speed") if link else None
+        result.append(InterfaceInfo(
+            name=name, kind=kind, up=up, link=link, active=up and link,
+            ipv4=addresses.get(name, []),
+            mac=_sys_net(name, "address") if kind != "can" else None,
+            speed_mbps=int(speed) if speed and speed.lstrip("-").isdigit() and int(speed) > 0 else None,
+            capturing=capture_on in (name, "any"),
+        ))
+    result.sort(key=lambda i: (not i.active, i.name))
+    return InterfacesResponse(status="success", count=len(result),
+                              active=sum(i.active for i in result), interfaces=result)
 
 
 # Run the server

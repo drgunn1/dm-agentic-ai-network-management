@@ -96,7 +96,8 @@ _PARTIAL_FUNC_CALL_LINE_RE = re.compile(
     r'(?m)^[ \t]*`?(?:[a-z]+(?:_[a-z_]*(?:\([^()\n]*(?:\)`?[ \t]*)?)?)?)?$')
 # A call to one of the agent's own tools in function form anywhere in the text
 # (after an invented image, say), and the start of one at the end of streamed text
-_AGENT_TOOL_NAMES = r'(?:get_bacnet_anomalies|get_network_statistics|get_device_details|control_capture)'
+_AGENT_TOOL_NAMES = (r'(?:get_bacnet_anomalies|get_network_statistics|get_device_details|'
+                     r'control_capture|get_network_interfaces)')
 # (also with braces: control_capture{"action": "stop"})
 _FUNC_CALL_RE = re.compile(r'`?\b' + _AGENT_TOOL_NAMES +
                            r'\s*(?:\([^()\n]*\)|\{[^{}\n]*\})`?')
@@ -178,7 +179,7 @@ class TurnCleaner:
 LLM_API_BASE = "http://127.0.0.1:8000/v1"
 LLM_MODEL = "Qwen2.5-7B-Instruct"
 AGENT_TOOLS = ("get_bacnet_anomalies", "get_network_statistics", "get_device_details",
-               "control_capture")
+               "control_capture", "get_network_interfaces")
 MAX_TURN_CHARS = 4000
 _RUNAWAY_RE = re.compile(r'data:image|base64,|\S{150,}')
 _TOOL_TEXT_RE = re.compile(r'(' + '|'.join(AGENT_TOOLS) + r')\s*([({][^\n]{0,80})?')
@@ -271,11 +272,19 @@ def route_capture(question: str):
     return None
 
 
+# Questions about the gateway's network interfaces ("what interfaces are available?")
+_INTERFACES_RE = re.compile(r'\b(network\s+)?(interfaces|nics|network\s+(ports|adapters|cards))\b|'
+                            r'\binterface\b.*\b(available|active|up|connected|list|exist)\b|'
+                            r'\b(which|what|list|show)\b.*\binterface\b')
+
+
 def route_question(question: str):
     """The tool a data question needs, from its words, as (name, args) or None."""
     capture = route_capture(question)
     if capture:
         return capture
+    if _INTERFACES_RE.search(question.lower()):
+        return "get_network_interfaces", {}
     q = question.lower()
     m = re.search(r'\b(?:device|instance|controller)\s*#?\s*(\d+)', q)
     if m:
@@ -362,6 +371,26 @@ def render_tool_result(tool: str, result) -> Optional[str]:
         lines.append(f"- First seen: {_when(d.get('first_seen'))}")
         lines.append(f"- Last seen: {_when(d.get('last_seen'))}")
         lines.append(f"- Packets: {d.get('packet_count', 0)}")
+        return "\n".join(lines)
+    if tool == "get_network_interfaces" and isinstance(result.get("interfaces"), list):
+        items = result["interfaces"]
+        if not items:
+            return "No network interfaces were found."
+        active = [i for i in items if i.get("active")]
+        head = (f"**{len(active)} of {len(items)} network interfaces are active** "
+                "(up, with a link):" if active else
+                f"**None of the {len(items)} network interfaces is active** (up, with a link).")
+        lines = [head, "", "| Interface | Type | State | IPv4 | Capture |", "|---|---|---|---|---|"]
+        for i in items:
+            if i.get("active"):
+                state = "**active**" + (f", {i['speed_mbps']} Mb/s" if i.get("speed_mbps") else "")
+            elif i.get("up"):
+                state = "up, no link"
+            else:
+                state = "down"
+            lines.append(f"| `{_md(i.get('name', '?'))}` | {_md(i.get('kind', ''))} | {state} | "
+                         f"{', '.join(_md(a) for a in i.get('ipv4') or []) or '-'} | "
+                         f"{'capturing' if i.get('capturing') else '-'} |")
         return "\n".join(lines)
     if tool == "control_capture" and "capturing" in result:
         msg = _md(result.get("message") or "")
@@ -597,7 +626,8 @@ class AgentService:
                 try:
                     # Turning capture on or off, or an error such as an unknown
                     # device, needs no comment from the model
-                    comment = name != "control_capture" and result.get("status") != "error"
+                    comment = (name not in ("control_capture", "get_network_interfaces")
+                               and result.get("status") != "error")
                     pieces = (stream_answer(query, name, args, result, SUMMARY_PROMPT)
                               if comment else _no_pieces())
                     async for piece in pieces:
